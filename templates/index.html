@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RizzTech</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <div class="page-shell">
+    <aside class="sidebar panel">
+      <div class="sidebar-block">
+        <div class="eyebrow">Control Center</div>
+        <h2>RizzTech</h2>
+        <div class="status-card">
+          <div class="label">AI Model</div>
+          <div class="value" id="model-name">{{ dashboard.model_name }}</div>
+          <p id="model-status">{{ dashboard.model_status.status }}: {{ dashboard.model_status.detail }}</p>
+        </div>
+      </div>
+
+      <div class="sidebar-block">
+        <label for="detail-mode">Response style</label>
+        <select id="detail-mode" name="detail_mode">
+          {% for option in dashboard.detail_options %}
+          <option value="{{ option }}">{{ option }}</option>
+          {% endfor %}
+        </select>
+
+        <label for="platform">Platform</label>
+        <select id="platform" name="platform">
+          {% for option in dashboard.platform_options %}
+          <option value="{{ option }}">{{ option }}</option>
+          {% endfor %}
+        </select>
+
+        <label for="issue-age">Issue age</label>
+        <select id="issue-age" name="issue_age">
+          {% for option in dashboard.issue_age_options %}
+          <option value="{{ option }}">{{ option }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="sidebar-block">
+        <div class="label">Starter prompts</div>
+        <div class="example-list">
+          {% for label, prompt in dashboard.examples.items() %}
+          <button class="secondary-button example-button" data-prompt="{{ prompt }}">{{ label }}</button>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="sidebar-block">
+        <div class="label">Created Tickets</div>
+        <div id="ticket-list" class="stack-list"></div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <section class="hero panel">
+        <div class="eyebrow">RizzTech AI</div>
+        <h1>Guide users, classify issues, and escalate smarter.</h1>
+        <p>
+          RizzTech is your AI help desk assistant for guided intake, live triage, clear support steps,
+          conversation history, and ticket workflows in one place.
+        </p>
+      </section>
+
+      <section class="top-grid">
+        <div class="panel intake-panel">
+          <div class="section-title">Describe the IT issue</div>
+          <textarea id="issue-input" placeholder="Example: I clicked a password reset link in an email, then my sign-in stopped working on my work laptop."></textarea>
+          <div class="upload-row">
+            <label class="upload-label" for="attachment">Attach screenshot or log</label>
+            <input id="attachment" type="file" accept=".png,.jpg,.jpeg,.txt,.log,.pdf">
+            <div id="attachment-meta" class="attachment-meta">No attachment selected.</div>
+          </div>
+          <div class="button-row">
+            <button id="preview-button" class="secondary-button">Preview Triage</button>
+            <button id="analyze-button">Analyze Issue</button>
+          </div>
+          <div id="message-banner" class="message-banner hidden"></div>
+        </div>
+
+        <div class="panel preview-panel">
+          <div class="section-title">Live triage preview</div>
+          <div id="preview-card" class="empty-state">
+            Start typing to preview the likely category, urgency, and escalation path.
+          </div>
+        </div>
+      </section>
+
+      <section class="content-grid">
+        <div class="left-column">
+          <div class="panel">
+            <div class="section-title">Conversation</div>
+            <div id="conversation-list" class="conversation-list">
+              <div class="empty-state">Your session conversation will appear here after analysis.</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="section-title">RizzTech Analysis</div>
+            <div id="result-root">
+              <div class="empty-state">Run an analysis to see the full help desk response.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="right-column">
+          <div class="panel">
+            <div class="section-title">Recent Analyses</div>
+            <div id="history-list" class="stack-list">
+              <div class="empty-state small">No analyses yet.</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="section-title">Feedback History</div>
+            <div id="feedback-list" class="stack-list">
+              <div class="empty-state small">No feedback yet.</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="section-title">Actions</div>
+            <div class="button-grid">
+              <button id="ticket-button">Create Ticket</button>
+              <button id="helpful-button" class="secondary-button">Helpful</button>
+              <button id="needs-work-button" class="secondary-button">Needs Work</button>
+              <button id="reset-button" class="ghost-button">Reset Session</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    window.__INITIAL_DASHBOARD__ = {{ dashboard|tojson }};
+  </script>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

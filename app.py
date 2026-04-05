@@ -1,397 +1,200 @@
-import streamlit as st
+import os
+from typing import Dict, Optional
 
-from helper import analyze_ticket, build_rule_based_result, get_model_name, get_model_status
+from flask import Flask, jsonify, render_template, request, session
+
+from helper import (
+    analyze_ticket,
+    build_rule_based_result,
+    create_ticket_record,
+    get_model_name,
+    get_model_status,
+)
 
 
 EXAMPLE_PROMPTS = {
-    "Phishing email": "I received an email saying my Microsoft 365 password expires today and it asked me to verify through a link. I already clicked it on my work laptop.",
-    "VPN outage": "Our sales team cannot connect to the VPN this morning and shared drives are unavailable for multiple users.",
-    "Locked account": "I cannot sign in after changing my password yesterday, and the authenticator code is not working either.",
-    "Slow device": "My computer is extremely slow, random popups keep appearing, and antivirus showed a warning.",
+    "Suspicious email": "I got an email asking me to verify my Microsoft 365 password through a link, and it looks suspicious.",
+    "VPN problem": "I cannot connect to the VPN from home, and shared drives are unavailable.",
+    "Locked account": "My password was changed yesterday and now I cannot sign in because MFA keeps failing.",
+    "Printer offline": "The office printer shows offline and my print jobs are stuck in the queue.",
 }
 
-
-st.set_page_config(
-    page_title="AI Help Desk Assistant",
-    page_icon="IT",
-    layout="wide",
-)
-
-if "ticket_input" not in st.session_state:
-    st.session_state.ticket_input = ""
-
-if "history" not in st.session_state:
-    st.session_state.history = []
+DETAIL_OPTIONS = ["Quick Fix", "Detailed", "Advanced"]
+PLATFORM_OPTIONS = ["Not specified", "Windows", "Mac", "Linux", "Mobile"]
+ISSUE_AGE_OPTIONS = ["Not specified", "Started today", "1-3 days", "About a week", "Longer than a week"]
 
 
-st.markdown(
-    """
-    <style>
-    :root {
-        --panel: rgba(255, 252, 247, 0.92);
-        --panel-strong: #fffaf2;
-        --ink: #1e2430;
-        --muted: #5f6777;
-        --border: rgba(45, 55, 72, 0.12);
-        --accent: #14532d;
-        --shadow: 0 22px 70px rgba(22, 28, 45, 0.10);
-        --rose: #9f1239;
-        --amber: #b7791f;
+app = Flask(__name__)
+app.secret_key = os.getenv("FLASK_SECRET_KEY", "local-help-desk-secret")
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
+
+
+def _default_state() -> Dict[str, object]:
+    return {
+        "conversation": [],
+        "analysis_history": [],
+        "created_tickets": [],
+        "feedback_log": [],
+        "latest_result": None,
     }
 
-    .stApp {
-        background:
-            radial-gradient(circle at top left, rgba(20, 83, 45, 0.15), transparent 28%),
-            radial-gradient(circle at top right, rgba(159, 18, 57, 0.11), transparent 24%),
-            linear-gradient(180deg, #f7f1e8 0%, #efe6d8 100%);
-        color: var(--ink);
+
+def _ensure_state() -> Dict[str, object]:
+    for key, value in _default_state().items():
+        session.setdefault(key, value)
+    return {
+        "conversation": session["conversation"],
+        "analysis_history": session["analysis_history"],
+        "created_tickets": session["created_tickets"],
+        "feedback_log": session["feedback_log"],
+        "latest_result": session["latest_result"],
     }
 
-    .block-container {
-        padding-top: 1.8rem;
-        padding-bottom: 2rem;
-        max-width: 1220px;
+
+def _build_context(form_data: Dict[str, str], file_storage: Optional[object]) -> Dict[str, str]:
+    context = {
+        "platform": form_data.get("platform", "Not specified"),
+        "issue_age": form_data.get("issue_age", "Not specified"),
+        "preferred_view": form_data.get("detail_mode", "Detailed"),
+        "screenshot_attached": "Yes" if file_storage and getattr(file_storage, "filename", "") else "No",
     }
 
-    .hero {
-        background: linear-gradient(135deg, rgba(255,255,255,0.88), rgba(255,248,238,0.78));
-        border: 1px solid var(--border);
-        box-shadow: var(--shadow);
-        border-radius: 28px;
-        padding: 2rem;
-        margin-bottom: 1.25rem;
-        backdrop-filter: blur(8px);
+    if file_storage and getattr(file_storage, "filename", ""):
+        file_storage.stream.seek(0, os.SEEK_END)
+        size_kb = round(file_storage.stream.tell() / 1024, 1)
+        file_storage.stream.seek(0)
+        context["attachment_name"] = file_storage.filename
+        context["attachment_type"] = file_storage.mimetype or "unknown"
+        context["attachment_size"] = f"{size_kb} KB"
+
+    return context
+
+
+def _serialize_dashboard() -> Dict[str, object]:
+    state = _ensure_state()
+    return {
+        "conversation": state["conversation"][-8:],
+        "analysis_history": state["analysis_history"][:8],
+        "created_tickets": state["created_tickets"][:6],
+        "feedback_log": state["feedback_log"][:10],
+        "latest_result": state["latest_result"],
+        "model_name": get_model_name(),
+        "model_status": get_model_status(),
+        "examples": EXAMPLE_PROMPTS,
+        "detail_options": DETAIL_OPTIONS,
+        "platform_options": PLATFORM_OPTIONS,
+        "issue_age_options": ISSUE_AGE_OPTIONS,
     }
 
-    .eyebrow {
-        color: #166534;
-        font-size: 0.8rem;
-        font-weight: 700;
-        letter-spacing: 0.14em;
-        text-transform: uppercase;
-        margin-bottom: 0.8rem;
-    }
 
-    .hero h1 {
-        font-size: 3rem;
-        line-height: 1.02;
-        margin: 0 0 0.6rem 0;
-        color: var(--ink);
-    }
-
-    .hero p, .body-copy {
-        font-size: 1rem;
-        line-height: 1.7;
-        color: var(--muted);
-    }
-
-    .glass-card {
-        background: var(--panel);
-        border: 1px solid var(--border);
-        box-shadow: var(--shadow);
-        border-radius: 24px;
-        padding: 1.15rem 1.2rem;
-    }
-
-    .metric-card {
-        background: var(--panel-strong);
-        border: 1px solid var(--border);
-        border-radius: 20px;
-        padding: 1rem 1.05rem;
-        min-height: 112px;
-    }
-
-    .metric-label {
-        font-size: 0.76rem;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        color: var(--muted);
-        margin-bottom: 0.35rem;
-    }
-
-    .metric-value {
-        font-size: 1.4rem;
-        font-weight: 700;
-        color: var(--ink);
-        line-height: 1.2;
-    }
-
-    .section-title {
-        font-size: 1.02rem;
-        font-weight: 700;
-        color: var(--ink);
-        margin-bottom: 0.55rem;
-    }
-
-    .step, .signal, .question, .history-card {
-        background: rgba(255,255,255,0.68);
-        border: 1px solid var(--border);
-        border-radius: 16px;
-        padding: 0.9rem 1rem;
-        margin-bottom: 0.7rem;
-    }
-
-    .step strong, .signal strong, .question strong {
-        color: var(--accent);
-    }
-
-    .priority-pill {
-        display: inline-block;
-        border-radius: 999px;
-        padding: 0.45rem 0.9rem;
-        font-size: 0.85rem;
-        font-weight: 700;
-        letter-spacing: 0.04em;
-        text-transform: uppercase;
-        margin-top: 0.55rem;
-    }
-
-    .preview-box {
-        background: linear-gradient(180deg, rgba(20, 83, 45, 0.08), rgba(255,255,255,0.55));
-        border: 1px solid var(--border);
-        border-radius: 20px;
-        padding: 1rem 1.1rem;
-        color: var(--muted);
-        min-height: 190px;
-    }
-
-    .status-box {
-        border-radius: 18px;
-        padding: 0.95rem 1rem;
-        margin-bottom: 0.9rem;
-        border: 1px solid var(--border);
-        background: rgba(255,255,255,0.72);
-    }
-
-    .stTextArea textarea {
-        min-height: 240px;
-        border-radius: 18px;
-        background: rgba(255, 252, 247, 0.95);
-        border: 1px solid rgba(30, 36, 48, 0.14);
-        color: var(--ink);
-        font-size: 1rem;
-        line-height: 1.65;
-    }
-
-    .stButton button {
-        width: 100%;
-        border-radius: 16px;
-        border: none;
-        padding: 0.85rem 1rem;
-        font-weight: 700;
-        background: linear-gradient(135deg, #166534, #0f3d27);
-        color: white;
-        box-shadow: 0 14px 30px rgba(15, 61, 39, 0.25);
-    }
-
-    @media (max-width: 900px) {
-        .hero h1 {
-            font-size: 2.25rem;
-        }
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-
-def render_metric(label: str, value: str) -> None:
-    st.markdown(
-        f"""
-        <div class="metric-card">
-            <div class="metric-label">{label}</div>
-            <div class="metric-value">{value}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+@app.get("/")
+def index():
+    preview = None
+    return render_template(
+        "index.html",
+        dashboard=_serialize_dashboard(),
+        preview=preview,
     )
 
 
-def render_cards(title: str, items: list[str], card_class: str, label: str) -> None:
-    st.markdown(f'<div class="section-title">{title}</div>', unsafe_allow_html=True)
-    for index, item in enumerate(items, start=1):
-        st.markdown(
-            f"""
-            <div class="{card_class}">
-                <strong>{label} {index}</strong><br>{item}
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+@app.post("/api/preview")
+def preview():
+    form_data = request.form.to_dict()
+    issue_text = form_data.get("issue", "").strip()
+    if not issue_text:
+        return jsonify({"ok": False, "error": "Describe the issue first."}), 400
+
+    file_storage = request.files.get("attachment")
+    context = _build_context(form_data, file_storage)
+    result = build_rule_based_result(issue_text, context=context, detail_mode=form_data.get("detail_mode", "Detailed"))
+    return jsonify({"ok": True, "preview": result})
 
 
-def load_example(prompt: str) -> None:
-    st.session_state.ticket_input = prompt
+@app.post("/api/analyze")
+def analyze():
+    state = _ensure_state()
+    form_data = request.form.to_dict()
+    issue_text = form_data.get("issue", "").strip()
+    if not issue_text:
+        return jsonify({"ok": False, "error": "Describe the issue first."}), 400
 
+    file_storage = request.files.get("attachment")
+    context = _build_context(form_data, file_storage)
+    detail_mode = form_data.get("detail_mode", "Detailed")
+    result = analyze_ticket(issue_text, context=context, detail_mode=detail_mode)
 
-status = get_model_status()
-model_name = get_model_name()
-
-with st.sidebar:
-    st.markdown("### Control Center")
-    st.markdown(
-        f"""
-        <div class="status-box">
-            <div class="metric-label">AI model</div>
-            <div class="metric-value" style="font-size:1.1rem;">{model_name}</div>
-            <div class="body-copy" style="font-size:0.92rem;">{status['status']}: {status['detail']}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    state["conversation"].append({"role": "user", "message": issue_text})
+    state["conversation"].append({"role": "assistant", "message": str(result["response_message"])})
+    state["analysis_history"].insert(
+        0,
+        {
+            "category": result["category"],
+            "priority": result["priority"],
+            "summary": result["summary"],
+        },
     )
+    state["analysis_history"] = state["analysis_history"][:8]
+    session["conversation"] = state["conversation"]
+    session["analysis_history"] = state["analysis_history"]
+    session["latest_result"] = result
+    session.modified = True
 
-    st.markdown("### Example tickets")
-    for label, prompt in EXAMPLE_PROMPTS.items():
-        st.button(label, on_click=load_example, args=(prompt,), use_container_width=True)
-
-    if st.session_state.history:
-        st.markdown("### Recent analyses")
-        for item in st.session_state.history[:4]:
-            st.markdown(
-                f"""
-                <div class="history-card">
-                    <strong>{item['category']}</strong><br>
-                    {item['summary']}
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+    return jsonify({"ok": True, "dashboard": _serialize_dashboard()})
 
 
-st.markdown(
-    """
-    <div class="hero">
-        <div class="eyebrow">AI-Enhanced IT Triage</div>
-        <h1>Make support tickets smarter, faster, and easier to act on.</h1>
-        <p>
-            This upgraded workspace gives you a live triage preview, stronger signal detection,
-            follow-up questions for the help desk, and a cleaner dashboard for escalating the right
-            incidents quickly.
-        </p>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+@app.post("/api/ticket")
+def create_ticket():
+    state = _ensure_state()
+    latest_result = state["latest_result"]
+    issue_text = request.form.get("issue", "").strip()
 
-top_cols = st.columns([1.2, 0.8], gap="large")
+    if not latest_result or not issue_text:
+        return jsonify({"ok": False, "error": "Analyze an issue before creating a ticket."}), 400
 
-with top_cols[0]:
-    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-    st.markdown('<div class="section-title">Describe the issue</div>', unsafe_allow_html=True)
-    user_input = st.text_area(
-        "Issue description",
-        key="ticket_input",
-        placeholder=(
-            "Example: Several employees cannot access the VPN, one user clicked a suspicious link, "
-            "or Outlook keeps crashing with an error after this morning's update."
-        ),
-        label_visibility="collapsed",
+    ticket = create_ticket_record(
+        issue_text,
+        latest_result,
+        {
+            "platform": request.form.get("platform", "Not specified"),
+            "issue_age": request.form.get("issue_age", "Not specified"),
+        },
     )
-    analyze = st.button("Analyze Ticket")
-    st.markdown("</div>", unsafe_allow_html=True)
+    state["created_tickets"].insert(0, ticket)
+    state["created_tickets"] = state["created_tickets"][:6]
+    session["created_tickets"] = state["created_tickets"]
+    session.modified = True
 
-with top_cols[1]:
-    preview = build_rule_based_result(user_input) if user_input.strip() else None
-    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-    st.markdown('<div class="section-title">Live triage preview</div>', unsafe_allow_html=True)
-    if preview:
-        pill_style = (
-            f"background:{preview['severity_color']}15; color:{preview['severity_color']}; "
-            f"border:1px solid {preview['severity_color']}35;"
-        )
-        st.markdown(
-            f"""
-            <div class="preview-box">
-                <div class="metric-label">Likely category</div>
-                <div class="metric-value" style="font-size:1.2rem;">{preview['category']}</div>
-                <div class="priority-pill" style="{pill_style}">{preview['priority']} priority</div>
-                <div style="margin-top:0.8rem;"><strong>Impact:</strong> {preview['impact']}</div>
-                <div style="margin-top:0.8rem;"><strong>Escalation:</strong> {preview['escalation_path']}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    else:
-        st.markdown(
-            """
-            <div class="preview-box">
-                Start typing an issue to preview category, urgency, and likely escalation path
-                before running the full analysis.
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    st.markdown("</div>", unsafe_allow_html=True)
+    return jsonify({"ok": True, "ticket": ticket, "dashboard": _serialize_dashboard()})
 
 
-if analyze:
-    if not user_input.strip():
-        st.warning("Enter an issue first so the assistant has something to analyze.")
-    else:
-        result = analyze_ticket(user_input)
-        st.session_state.history.insert(
-            0,
-            {
-                "category": result["category"],
-                "summary": result["summary"],
-            },
-        )
-        st.session_state.history = st.session_state.history[:6]
+@app.post("/api/feedback")
+def feedback():
+    state = _ensure_state()
+    latest_result = state["latest_result"]
+    feedback_value = request.form.get("feedback", "").strip()
+    if not latest_result or not feedback_value:
+        return jsonify({"ok": False, "error": "Analyze an issue before leaving feedback."}), 400
 
-        pill_style = (
-            f"background:{result['severity_color']}15; color:{result['severity_color']}; "
-            f"border:1px solid {result['severity_color']}35;"
-        )
+    item = {
+        "category": latest_result["category"],
+        "priority": latest_result["priority"],
+        "feedback": feedback_value,
+    }
+    state["feedback_log"].insert(0, item)
+    state["feedback_log"] = state["feedback_log"][:10]
+    session["feedback_log"] = state["feedback_log"]
+    session.modified = True
 
-        st.markdown("### Triage Result")
-        metric_cols = st.columns(5, gap="medium")
-        with metric_cols[0]:
-            render_metric("Category", str(result["category"]))
-        with metric_cols[1]:
-            render_metric("Priority", str(result["priority"]))
-        with metric_cols[2]:
-            render_metric("Impact", str(result["impact"]))
-        with metric_cols[3]:
-            render_metric("Confidence", str(result["confidence"]))
-        with metric_cols[4]:
-            render_metric("Model", str(result["model_used"]))
+    return jsonify({"ok": True, "dashboard": _serialize_dashboard()})
 
-        main_cols = st.columns([1.1, 0.9], gap="large")
 
-        with main_cols[0]:
-            st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-            st.markdown('<div class="section-title">Likely cause</div>', unsafe_allow_html=True)
-            st.markdown(f'<div class="body-copy">{result["cause"]}</div>', unsafe_allow_html=True)
-            st.markdown(
-                f'<div class="priority-pill" style="{pill_style}">{result["priority"]} priority ticket</div>',
-                unsafe_allow_html=True,
-            )
-            st.markdown("</div>", unsafe_allow_html=True)
+@app.post("/api/reset")
+def reset():
+    for key in _default_state():
+        session.pop(key, None)
+    session.modified = True
+    return jsonify({"ok": True, "dashboard": _serialize_dashboard()})
 
-            st.markdown('<div class="glass-card" style="margin-top:1rem;">', unsafe_allow_html=True)
-            render_cards("Recommended next steps", result["steps"], "step", "Step")
-            st.markdown("</div>", unsafe_allow_html=True)
 
-            st.markdown('<div class="glass-card" style="margin-top:1rem;">', unsafe_allow_html=True)
-            render_cards("Signals detected", result["signals"], "signal", "Signal")
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        with main_cols[1]:
-            st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-            st.markdown('<div class="section-title">Executive summary</div>', unsafe_allow_html=True)
-            st.markdown(f'<div class="body-copy">{result["summary"]}</div>', unsafe_allow_html=True)
-            st.markdown("</div>", unsafe_allow_html=True)
-
-            st.markdown('<div class="glass-card" style="margin-top:1rem;">', unsafe_allow_html=True)
-            st.markdown('<div class="section-title">Escalation path</div>', unsafe_allow_html=True)
-            st.markdown(f'<div class="body-copy">{result["escalation_path"]}</div>', unsafe_allow_html=True)
-            st.markdown("</div>", unsafe_allow_html=True)
-
-            st.markdown('<div class="glass-card" style="margin-top:1rem;">', unsafe_allow_html=True)
-            render_cards(
-                "Follow-up questions for the analyst",
-                result["follow_up_questions"],
-                "question",
-                "Question",
-            )
-            st.markdown("</div>", unsafe_allow_html=True)
+if __name__ == "__main__":
+    app.run(debug=True)
